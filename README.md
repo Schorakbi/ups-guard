@@ -31,7 +31,7 @@ Why it exists: ViewPower started burning **two full CPU cores** at idle on our P
   - optional tray icon (green, orange or red dot, values in the tooltip) that starts at sign-in; closing the window then keeps it in the tray. About 2 MB.
 - **Shared values** for other apps (for example AIO Screen boxes): shared memory `Global\UpsGuard.Status`, layout in [`src/share.rs`](src/share.rs).
 
-Questions (`Q...`) are sent freely. The only other commands it can send are a fixed list in code (`ups::Control`): `T` (quick battery test), `CT` (stop test), `BZON` / `BZOFF` (beeper), `S<n>` (output off in *n* minutes, back on with mains) and `CS` (cancel that). Nothing can change the UPS settings or start the deep battery test. The app asks the service for these over the pipe `\\.\pipe\UpsGuard` (signed-in users only, local only).
+Questions (`Q...`) are sent freely. The only other commands it can send are a fixed list in code (`ups::Control`): `T` (quick battery test), `CT` (stop test), `PEA` / `PDA` (beeper/alarm on or off), `S<n>` (output off in *n* minutes, back on with mains) and `CS` (cancel that). Nothing can change the UPS settings or start the deep battery test. The app asks the service for these over the pipe `\\.\pipe\UpsGuard` (signed-in users only, local only).
 
 ## Install
 

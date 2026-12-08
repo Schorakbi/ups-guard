@@ -178,7 +178,7 @@ pub enum Control {
     QuickTest,
     /// "CT": stop a battery test.
     StopTest,
-    /// "BZON" / "BZOFF".
+    /// "PEA" / "PDA": the alarm setting ("a" in QFLAG). BZON/BZOFF is refused (NAK) by the WPHVT1K0.
     BeeperOn,
     BeeperOff,
     /// "S<nn>": turn the output off after n minutes (1 to 10), and back on when mains power returns.
@@ -192,8 +192,8 @@ impl Control {
         match self {
             Control::QuickTest => "T".into(),
             Control::StopTest => "CT".into(),
-            Control::BeeperOn => "BZON".into(),
-            Control::BeeperOff => "BZOFF".into(),
+            Control::BeeperOn => "PEA".into(),
+            Control::BeeperOff => "PDA".into(),
             Control::OffThenOnWhenMainsBack(m) => format!("S{:02}", m.clamp(1, 10)),
             Control::CancelOff => "CS".into(),
         }

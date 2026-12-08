@@ -85,11 +85,28 @@ unsafe fn serve(to_monitor: Sender<Msg>) {
 /// App side: sends one request and returns the service's answer.
 pub fn request(what: &str) -> String {
     let name = wide(NAME);
-    let mut out = [0u8; 512];
-    let mut n = 0u32;
-    let ok = unsafe { CallNamedPipeW(name.as_ptr(), what.as_ptr() as *const _, what.len() as u32, out.as_mut_ptr() as *mut _, out.len() as u32, &mut n, 15_000) };
-    if ok == 0 {
-        return "Could not reach the UPS Guard service (is it running?).".into();
+    unsafe {
+        // Only read and write data: the pipe grants signed-in users nothing more (CallNamedPipe asks for more and is refused).
+        let mut pipe = INVALID_HANDLE_VALUE;
+        for _ in 0..3 {
+            pipe = CreateFileW(name.as_ptr(), GENERIC_READ | FILE_WRITE_DATA, 0, std::ptr::null(), OPEN_EXISTING, 0, 0);
+            if pipe != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY {
+                break;
+            }
+            WaitNamedPipeW(name.as_ptr(), 5_000);
+        }
+        if pipe == INVALID_HANDLE_VALUE {
+            return format!("Could not reach the UPS Guard service (error {}). Is it running?", GetLastError());
+        }
+        let mut written = 0u32;
+        let mut out = [0u8; 512];
+        let mut n = 0u32;
+        let ok = WriteFile(pipe, what.as_ptr(), what.len() as u32, &mut written, null_mut()) != 0
+            && ReadFile(pipe, out.as_mut_ptr(), out.len() as u32, &mut n, null_mut()) != 0;
+        CloseHandle(pipe);
+        if !ok {
+            return "The UPS Guard service did not answer.".into();
+        }
+        String::from_utf8_lossy(&out[..n as usize]).to_string()
     }
-    String::from_utf8_lossy(&out[..n as usize]).to_string()
 }
