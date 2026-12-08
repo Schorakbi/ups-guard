@@ -16,7 +16,7 @@ use crate::ups::{self, Device, Error, Mode, Status};
 use crate::log;
 
 pub trait Source {
-    fn read(&mut self, full: bool) -> Result<Status, Error>;
+    fn read(&mut self) -> Result<Status, Error>;
     /// Model description, read when contact is made.
     fn describe(&mut self) -> String;
 }
@@ -33,11 +33,11 @@ impl Hid {
 }
 
 impl Source for Hid {
-    fn read(&mut self, full: bool) -> Result<Status, Error> {
+    fn read(&mut self) -> Result<Status, Error> {
         if self.dev.is_none() {
             self.dev = Some(Device::open()?);
         }
-        let result = ups::read_status(self.dev.as_ref().unwrap(), full);
+        let result = ups::read_status(self.dev.as_ref().unwrap());
         if result.is_err() {
             self.dev = None;
         }
@@ -65,7 +65,7 @@ impl Simulated {
 }
 
 impl Source for Simulated {
-    fn read(&mut self, _full: bool) -> Result<Status, Error> {
+    fn read(&mut self) -> Result<Status, Error> {
         let t = self.start.elapsed().as_secs_f64();
         let on_battery = (10.0..100.0).contains(&t);
         let mut st = Status::empty(if on_battery { Mode::Battery } else { Mode::Line });
@@ -80,6 +80,7 @@ impl Source for Simulated {
         st.capacity_pct = Some(capacity);
         st.runtime_min = Some((15.0 * capacity / 100.0).round());
         st.battery_low = capacity < 20.0;
+        st.warnings_read = true;
         Ok(st)
     }
 
@@ -149,7 +150,6 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
     let mut fault_logged = false;
     let mut outage = Outage::default();
     let mut countdown: Option<Countdown> = None;
-    let mut last_full = Instant::now() - Duration::from_secs(3600);
     let mut last_loop = Instant::now();
 
     loop {
@@ -174,12 +174,11 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
             ));
         }
 
-        let full = last_full.elapsed() >= Duration::from_secs(30);
         let mut on_battery = false;
-        match source.read(full) {
-            Ok(st) => {
-                if full {
-                    last_full = Instant::now();
+        match source.read() {
+            Ok(mut st) => {
+                if !st.warnings_read {
+                    st.warnings = last_warnings.clone();
                 }
                 failures = 0;
                 if !connected {
@@ -249,11 +248,17 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
                     }
                 }
                 fault_logged = faulty;
-                if full && st.warnings != last_warnings {
-                    if st.warnings.is_empty() {
-                        log::write("UPS warnings cleared");
-                    } else {
-                        log::write(&format!("UPS warning flags on: {:?}", st.warnings));
+                if st.warnings != last_warnings {
+                    let new: Vec<usize> = st.warnings.iter().copied().filter(|b| !last_warnings.contains(b)).collect();
+                    for b in &new {
+                        log::write(&format!("UPS WARNING: {}", ups::warning_text(*b)));
+                    }
+                    for b in last_warnings.iter().filter(|b| !st.warnings.contains(b)) {
+                        log::write(&format!("UPS warning cleared: {}", ups::warning_text(*b)));
+                    }
+                    let shown: Vec<String> = new.iter().filter(|b| **b != 7).map(|b| format!("- {}", ups::warning_text(*b))).collect();
+                    if cfg.notify && !shown.is_empty() {
+                        notify::info(&format!("The UPS reports a warning:\n\n{}\n\nOpen UPS Guard to see its state.", shown.join("\n")), true, 0);
                     }
                     last_warnings = st.warnings.clone();
                 }
@@ -321,7 +326,7 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
                     connected = false;
                 }
                 if let Some(s) = &share {
-                    s.write(&Values { mode: b'?', flags: 0, numbers: [f64::NAN; 11] });
+                    s.write(&Values { mode: b'?', flags: 0, numbers: [f64::NAN; 11], warnings: 0 });
                 }
             }
         }
@@ -438,5 +443,6 @@ fn share_write(share: &Option<Writer>, st: &Status, since: Option<Instant>, pend
             nan(st.output_a),
             since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
         ],
+        warnings: ups::warning_mask(&st.warnings),
     });
 }

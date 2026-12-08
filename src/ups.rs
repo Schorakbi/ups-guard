@@ -246,6 +246,7 @@ pub struct Status {
     pub runtime_min: Option<f64>,
     /// Indexes of the QWS warning flags that are on (0 = none).
     pub warnings: Vec<usize>,
+    pub warnings_read: bool,
 }
 
 fn num(s: Option<&&str>) -> Option<f64> {
@@ -294,6 +295,90 @@ pub fn parse_qws(s: &str) -> Vec<usize> {
     s.bytes().enumerate().filter(|(_, b)| *b == b'1').map(|(i, _)| i).collect()
 }
 
+/// Meaning of each QWS bit, as decoded by the NUT voltronic driver (nutdrv_qx_voltronic.c, voltronic_warning).
+const WARNINGS: [&str; 62] = [
+    "Battery disconnected",
+    "Neutral not connected",
+    "Site fault (wiring)",
+    "Phase sequence incorrect",
+    "Phase sequence incorrect in bypass",
+    "Input frequency unstable in bypass",
+    "Battery overcharged",
+    "Low battery",
+    "Overload",
+    "Fan alarm",
+    "Emergency power off (EPO) enabled",
+    "Unable to turn on the UPS",
+    "Over temperature",
+    "Charger alarm",
+    "Remote auto shutdown",
+    "L1 input fuse not working",
+    "L2 input fuse not working",
+    "L3 input fuse not working",
+    "Positive PFC abnormal in L1",
+    "Negative PFC abnormal in L1",
+    "Positive PFC abnormal in L2",
+    "Negative PFC abnormal in L2",
+    "Positive PFC abnormal in L3",
+    "Negative PFC abnormal in L3",
+    "CAN-bus communication abnormal",
+    "Synchronous signal circuit abnormal",
+    "Synchronous pulse signal circuit abnormal",
+    "Host signal circuit abnormal",
+    "Parallel cable: male connector not connected well",
+    "Parallel cable: female connector not connected well",
+    "Parallel cable not connected well",
+    "Parallel systems: battery connection not consistent",
+    "Parallel systems: AC connection not consistent",
+    "Parallel systems: bypass connection not consistent",
+    "Parallel systems: UPS models not consistent",
+    "Parallel systems: capacities not consistent",
+    "Parallel systems: auto restart setting not consistent",
+    "Battery cell overcharge",
+    "Parallel systems: battery protection setting not consistent",
+    "Parallel systems: battery detection setting not consistent",
+    "Parallel systems: bypass-not-allowed setting not consistent",
+    "Parallel systems: converter setting not consistent",
+    "Parallel systems: bypass high frequency loss point not consistent",
+    "Parallel systems: bypass low frequency loss point not consistent",
+    "Parallel systems: bypass high voltage loss point not consistent",
+    "Parallel systems: bypass low voltage loss point not consistent",
+    "Parallel systems: AC high frequency loss point not consistent",
+    "Parallel systems: AC low frequency loss point not consistent",
+    "Parallel systems: AC high voltage loss point not consistent",
+    "Parallel systems: AC low voltage loss point not consistent",
+    "Locked in bypass after 3 overloads within 30 min",
+    "Three-phase AC input current unbalance",
+    "Three-phase input current unbalance in battery mode",
+    "Inverter inter-current unbalance",
+    "Programmable outlets cut off pre-alarm",
+    "Battery needs replacing",
+    "Input phase angle abnormal",
+    "Cover of the maintenance switch is open",
+    "",
+    "",
+    "",
+    "EEPROM operation error",
+];
+
+/// Plain-words name of a QWS warning bit.
+pub fn warning_text(bit: usize) -> String {
+    match WARNINGS.get(bit) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => format!("Unknown warning (bit {})", bit + 1),
+    }
+}
+
+/// Warnings that mean the UPS or its battery needs attention now (shown in red).
+pub fn warning_serious(bit: usize) -> bool {
+    matches!(bit, 0 | 6 | 8 | 9 | 11 | 12 | 13 | 37 | 50 | 55 | 61)
+}
+
+/// The QWS bits as a mask (bits 0..63), for the shared memory.
+pub fn warning_mask(bits: &[usize]) -> u64 {
+    bits.iter().filter(|b| **b < 64).fold(0u64, |m, b| m | 1u64 << b)
+}
+
 impl Status {
     pub fn empty(mode: Mode) -> Status {
         Status {
@@ -311,6 +396,7 @@ impl Status {
             capacity_pct: None,
             runtime_min: None,
             warnings: Vec::new(),
+            warnings_read: false,
         }
     }
 }
@@ -335,14 +421,17 @@ pub fn read_info(dev: &Device) -> Result<Info, Error> {
     })
 }
 
-/// Reads mode, status and battery. `full` also reads the warnings.
-pub fn read_status(dev: &Device, full: bool) -> Result<Status, Error> {
+/// Reads mode, status, battery and warnings. A failed warnings read leaves `warnings_read` false.
+pub fn read_status(dev: &Device) -> Result<Status, Error> {
     let mode = Mode::parse(&dev.query("QMOD")?);
     let mut st = Status::empty(mode);
     parse_qgs(&dev.query("QGS")?, &mut st)?;
     parse_qbv(&dev.query("QBV")?, &mut st)?;
-    if full {
-        st.warnings = parse_qws(&dev.query("QWS")?);
+    if let Ok(s) = dev.query("QWS") {
+        if !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1') {
+            st.warnings = parse_qws(&s);
+            st.warnings_read = true;
+        }
     }
     Ok(st)
 }

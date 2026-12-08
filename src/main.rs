@@ -39,7 +39,7 @@ fn status() -> i32 {
         Ok(i) => println!("Model        {}  {} VA  batteries {}", i.model, i.va, i.batteries),
         Err(e) => println!("Model        ? ({e})"),
     }
-    match ups::read_status(&dev, true) {
+    match ups::read_status(&dev) {
         Ok(st) => {
             let f = |v: Option<f64>, d: usize, u: &str| v.map(|x| format!("{x:.d$} {u}")).unwrap_or_else(|| "?".into());
             println!("Mode         {}", st.mode.name());
@@ -50,7 +50,7 @@ fn status() -> i32 {
             println!("Temperature  {}", f(st.temperature_c, 1, "°C"));
             println!("Battery low  {}", if st.battery_low { "YES" } else { "no" });
             println!("UPS fault    {}", if st.ups_failed { "YES" } else { "no" });
-            println!("Warnings     {}", if st.warnings.is_empty() { "none".to_string() } else { format!("{:?}", st.warnings) });
+            println!("Warnings     {}", if st.warnings.is_empty() { "none".to_string() } else { st.warnings.iter().map(|b| ups::warning_text(*b)).collect::<Vec<_>>().join(", ") });
             0
         }
         Err(e) => {

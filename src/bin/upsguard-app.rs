@@ -10,7 +10,7 @@ use std::ptr::null;
 
 use upsguard::config::{self, Action, Config};
 use upsguard::share::{self, Reader};
-use upsguard::{power, service};
+use upsguard::{power, service, ups};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -47,6 +47,8 @@ const ID_COUNTDOWN: isize = 105;
 const ID_NOTIFY: isize = 106;
 const ID_DRYRUN: isize = 107;
 const ID_SAVE: isize = 108;
+const ID_POLL: isize = 109;
+const ID_PROBLEMS: isize = 111;
 const ID_EVENTS: isize = 110;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +81,7 @@ struct App {
     controls: Vec<(isize, HWND)>,
     events: HWND,
     status_text: String,
+    problems_only: bool,
     bg_brush: HBRUSH,
     card_brush: HBRUSH,
 }
@@ -182,7 +185,7 @@ impl App {
         unsafe {
             SendMessageW(self.events, WM_SETREDRAW, 0, 0);
             SendMessageW(self.events, LB_RESETCONTENT, 0, 0);
-            for l in lines.iter().rev().take(3000) {
+            for l in lines.iter().rev().filter(|l| !self.problems_only || is_problem(l)).take(3000) {
                 let t = w(l);
                 SendMessageW(self.events, LB_ADDSTRING, 0, t.as_ptr() as isize);
             }
@@ -212,8 +215,11 @@ impl App {
             let show = |h: HWND, on: bool| {
                 ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
             };
-            MoveWindow(self.events, self.s(20), top + self.s(8), r.right - self.s(40), r.bottom - top - self.s(28), 1);
+            MoveWindow(self.events, self.s(20), top + self.s(44), r.right - self.s(40), r.bottom - top - self.s(64), 1);
             show(self.events, self.tab == Tab::Events);
+            let problems = self.control(ID_PROBLEMS);
+            MoveWindow(problems, self.s(22), top + self.s(10), self.s(24), self.s(24), 1);
+            show(problems, self.tab == Tab::Events);
 
             let x = self.s(370);
             let row = |i: i32| top + self.s(24) + i * self.s(46);
@@ -227,9 +233,10 @@ impl App {
             place(ID_CAPACITY, 2, 80, 28);
             place(ID_RUNTIME, 3, 80, 28);
             place(ID_COUNTDOWN, 4, 80, 28);
-            place(ID_NOTIFY, 5, 24, 24);
-            place(ID_DRYRUN, 6, 24, 24);
-            place(ID_SAVE, 7, 140, 34);
+            place(ID_POLL, 5, 80, 28);
+            place(ID_NOTIFY, 6, 24, 24);
+            place(ID_DRYRUN, 7, 24, 24);
+            place(ID_SAVE, 8, 140, 34);
         }
     }
 
@@ -246,6 +253,7 @@ impl App {
                 (ID_CAPACITY, self.cfg.min_capacity),
                 (ID_RUNTIME, self.cfg.min_runtime),
                 (ID_COUNTDOWN, self.cfg.countdown_seconds),
+                (ID_POLL, self.cfg.poll_seconds),
             ] {
                 let t = w(&v.to_string());
                 SetWindowTextW(self.control(id), t.as_ptr());
@@ -275,6 +283,7 @@ impl App {
         c.min_capacity = self.number(ID_CAPACITY).unwrap_or(c.min_capacity).clamp(5, 90);
         c.min_runtime = self.number(ID_RUNTIME).unwrap_or(c.min_runtime).clamp(1, 60);
         c.countdown_seconds = self.number(ID_COUNTDOWN).unwrap_or(c.countdown_seconds).clamp(10, 600);
+        c.poll_seconds = self.number(ID_POLL).unwrap_or(c.poll_seconds).clamp(1, 60);
         c.notify = unsafe { SendMessageW(self.control(ID_NOTIFY), BM_GETCHECK, 0, 0) } == 1;
         c.dry_run = unsafe { SendMessageW(self.control(ID_DRYRUN), BM_GETCHECK, 0, 0) } == 1;
         match c.save() {
@@ -318,6 +327,15 @@ unsafe fn text(dc: HDC, s: &str, font: HFONT, color: u32, r: RECT, flags: u32) {
     DrawTextW(dc, t.as_ptr(), t.len() as i32, &mut r, flags | DT_NOPREFIX);
 }
 
+const PROBLEM_WORDS: [&str; 16] = [
+    "POWER CUT", "Power is back", "FAULT", "WARNING", "warning", "BATTERY LOW", "No contact", "Contact back", "Countdown", "FAILED",
+    "DRY RUN", "Shutting down", "Hibernating", "Cancelled", "acting", "Could not",
+];
+
+fn is_problem(line: &str) -> bool {
+    PROBLEM_WORDS.iter().any(|w| line.contains(w))
+}
+
 fn num(v: f64, digits: usize, unit: &str) -> String {
     if v.is_nan() { "–".into() } else { format!("{v:.digits$}{unit}") }
 }
@@ -348,7 +366,9 @@ unsafe fn paint(app: &App, dc: HDC) {
     let top = s(64);
     match app.tab {
         Tab::Dashboard => paint_dashboard(app, dc, r, top),
-        Tab::Events => {}
+        Tab::Events => {
+            text(dc, "Problems only (warnings, faults, power cuts, actions)", app.fonts.normal, TEXT, RECT { left: s(54), top: top + s(10), right: r.right - s(20), bottom: top + s(34) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
         Tab::Settings => {
             let labels = [
                 ("When the power is out too long", "Hibernate keeps your open apps (needs hibernation on)"),
@@ -356,6 +376,7 @@ unsafe fn paint(app: &App, dc: HDC) {
                 ("Or when the charge falls to (%)", ""),
                 ("Or when runtime left falls to (min)", ""),
                 ("Warning before acting (s)", "With OK (now) and Cancel buttons"),
+                ("Check the UPS every (s)", "1 to 60. On battery it always checks every second"),
                 ("Show messages on screen", "Power cut, power back, countdown"),
                 ("Test mode (dry run)", "Only writes what it would do in the log"),
             ];
@@ -364,7 +385,7 @@ unsafe fn paint(app: &App, dc: HDC) {
                 text(dc, l, app.fonts.normal, TEXT, RECT { left: s(24), top: y, right: s(360), bottom: y + s(20) }, DT_LEFT | DT_SINGLELINE);
                 text(dc, hint, app.fonts.small, DIM, RECT { left: s(24), top: y + s(19), right: s(360), bottom: y + s(38) }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            let y = top + s(24) + 7 * s(46);
+            let y = top + s(24) + 8 * s(46);
             text(dc, &app.status_text, app.fonts.normal, GREEN, RECT { left: s(530), top: y, right: r.right - s(20), bottom: y + s(34) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             let y = y + s(56);
             text(dc, &format!("Settings file: {}", config::path().display()), app.fonts.small, DIM, RECT { left: s(24), top: y, right: r.right - s(20), bottom: y + s(20) }, DT_LEFT | DT_SINGLELINE);
@@ -397,6 +418,8 @@ unsafe fn paint_dashboard(app: &App, dc: HDC, r: RECT, top: i32) {
         ("UPS FAULT", RED)
     } else if flags & share::ON_BATTERY != 0 {
         ("On battery", ORANGE)
+    } else if v.map(|v| v.warnings != 0).unwrap_or(false) && connected {
+        ("On mains power, with a warning", ORANGE)
     } else {
         ("On mains power", GREEN)
     };
@@ -468,6 +491,57 @@ unsafe fn paint_dashboard(app: &App, dc: HDC, r: RECT, top: i32) {
     value_card(row(y2, s(112), 2, 0), "INPUT (WALL)", num(n(0), 1, " V"), num(n(1), 1, " Hz"), None);
     value_card(row(y2, s(112), 2, 1), "OUTPUT (TO THE PC)", num(n(2), 1, " V"), format!("{}  ·  {}", num(n(3), 1, " Hz"), num(n(9), 1, " A")), None);
 
+    let y3 = y2 + s(112) + gap;
+    let hc = RECT { left: m, top: y3, right: r.right - m, bottom: y3 + s(118) };
+    round(dc, &hc, CARD, s(14));
+    text(dc, "HEALTH", app.fonts.small, DIM, RECT { left: hc.left + s(18), top: hc.top + s(14), right: hc.right - s(14), bottom: hc.top + s(32) }, DT_LEFT | DT_SINGLELINE);
+    let mut problems: Vec<(String, u32)> = Vec::new();
+    if connected {
+        let mode = v.map(|v| v.mode).unwrap_or(b'?');
+        if flags & share::FAULT != 0 {
+            problems.push(("The UPS reports a fault: check its display".into(), RED));
+        }
+        if flags & share::BATTERY_LOW != 0 {
+            problems.push(("Battery low".into(), RED));
+        }
+        if mode == b'Y' {
+            problems.push(("Bypass mode: the PC gets wall power directly, not through the inverter".into(), ORANGE));
+        }
+        if mode == b'T' {
+            problems.push(("Battery self-test running".into(), ACCENT));
+        }
+        let mask = v.map(|v| v.warnings).unwrap_or(0);
+        for bit in 0..64usize {
+            if mask & (1u64 << bit) != 0 && !(bit == 7 && flags & share::BATTERY_LOW != 0) {
+                problems.push((ups::warning_text(bit), if ups::warning_serious(bit) { RED } else { ORANGE }));
+            }
+        }
+    }
+    let lines: Vec<(String, u32)> = if !connected {
+        vec![("Unknown: no data from the UPS".into(), DIM)]
+    } else if problems.is_empty() {
+        vec![("No problems: no fault, no warning from the UPS".into(), GREEN)]
+    } else if problems.len() > 6 {
+        let more = problems.len() - 5;
+        problems.into_iter().take(5).chain(std::iter::once((format!("+{more} more (see Events)"), DIM))).collect()
+    } else {
+        problems
+    };
+    let col_w = (hc.right - hc.left - s(36)) / 2;
+    for (i, (t, c)) in lines.iter().enumerate() {
+        let (col, rowi) = ((i / 3) as i32, (i % 3) as i32);
+        let x = hc.left + s(18) + col * col_w;
+        let y = hc.top + s(38) + rowi * s(24);
+        let b = CreateSolidBrush(*c);
+        let ob = SelectObject(dc, b);
+        let op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, x, y + s(6), x + s(10), y + s(16));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(b);
+        text(dc, t, app.fonts.normal, TEXT, RECT { left: x + s(18), top: y, right: x + col_w - s(10), bottom: y + s(22) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
     let foot = if fresh { format!("Updated {:.0} s ago", age as f64 / 1000.0) } else { "Waiting for the service…".into() };
     text(dc, &foot, app.fonts.small, DIM, RECT { left: m, top: r.bottom - s(28), right: r.right - m, bottom: r.bottom - s(8) }, DT_RIGHT | DT_SINGLELINE);
 }
@@ -526,10 +600,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COMMAND => {
-            if (wp & 0xFFFF) as isize == ID_SAVE {
+            let id = (wp & 0xFFFF) as isize;
+            if id == ID_SAVE || id == ID_PROBLEMS {
                 APP.with(|a| {
                     if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
-                        app.save();
+                        if id == ID_SAVE {
+                            app.save();
+                        } else {
+                            app.problems_only = SendMessageW(app.control(ID_PROBLEMS), BM_GETCHECK, 0, 0) == 1;
+                            app.load_events();
+                        }
                     }
                 });
             }
@@ -565,7 +645,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 820 * dpi / 96, y: 560 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 820 * dpi / 96, y: 690 * dpi / 96 };
             0
         }
         WM_DESTROY => {
@@ -664,12 +744,12 @@ fn main() {
         }
         dark_theme(combo, "DarkMode_CFD");
         let mut controls = vec![(ID_ACTION, combo)];
-        for id in [ID_AFTER, ID_CAPACITY, ID_RUNTIME, ID_COUNTDOWN] {
+        for id in [ID_AFTER, ID_CAPACITY, ID_RUNTIME, ID_COUNTDOWN, ID_POLL] {
             let e = child("EDIT", (ES_NUMBER as u32) | WS_BORDER | WS_TABSTOP, id);
             dark_theme(e, "DarkMode_CFD");
             controls.push((id, e));
         }
-        for id in [ID_NOTIFY, ID_DRYRUN] {
+        for id in [ID_NOTIFY, ID_DRYRUN, ID_PROBLEMS] {
             let cb = child("BUTTON", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, id);
             dark_theme(cb, "DarkMode_Explorer");
             controls.push((id, cb));
@@ -697,6 +777,7 @@ fn main() {
             controls,
             events,
             status_text: String::new(),
+            problems_only: false,
             bg_brush: CreateSolidBrush(BG),
             card_brush: CreateSolidBrush(CARD),
         };
@@ -705,7 +786,7 @@ fn main() {
         app.make_fonts();
         app.refresh();
         app.settings_to_controls();
-        let (width, height) = (app.s(980), app.s(660));
+        let (width, height) = (app.s(980), app.s(700));
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         SetWindowPos(hwnd, 0, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);

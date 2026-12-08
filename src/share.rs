@@ -3,9 +3,10 @@
 //! "Local\UpsGuard.Status" when running in a console.
 //!
 //! Layout (little endian, 128 bytes):
-//!   0 u32 magic "UPSG" | 4 u32 version 1 | 8 i64 updated (Unix ms, written last) | 16 u8 mode letter | 17 u8 flags
+//!   0 u32 magic "UPSG" | 4 u32 version 2 | 8 i64 updated (Unix ms, written last) | 16 u8 mode letter | 17 u8 flags
 //!   24.. f64: input V, input Hz, output V, output Hz, load %, battery V, capacity %, runtime min, temperature °C,
 //!             output A, seconds on battery (NaN = unknown)
+//!   112 u64: UPS warning bits (QWS bit n = 1 << n, see ups::warning_text)
 //! Flags: 1 connected, 2 on battery, 4 battery low, 8 warning, 16 fault, 32 action pending.
 
 use std::ffi::c_void;
@@ -30,6 +31,7 @@ pub struct Values {
     pub mode: u8,
     pub flags: u8,
     pub numbers: [f64; 11],
+    pub warnings: u64,
 }
 
 pub struct Writer {
@@ -69,7 +71,7 @@ impl Writer {
                 return None;
             }
             (view as *mut u32).write_unaligned(MAGIC);
-            (view.add(4) as *mut u32).write_unaligned(1);
+            (view.add(4) as *mut u32).write_unaligned(2);
             Some(Writer { mapping, view })
         }
     }
@@ -81,6 +83,7 @@ impl Writer {
             for (i, n) in v.numbers.iter().enumerate() {
                 (self.view.add(24 + i * 8) as *mut f64).write_unaligned(*n);
             }
+            (self.view.add(112) as *mut u64).write_unaligned(v.warnings);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             (self.view.add(8) as *mut i64).write_unaligned(unix_ms());
         }
@@ -133,7 +136,8 @@ impl Reader {
             for (i, n) in numbers.iter_mut().enumerate() {
                 *n = (self.view.add(24 + i * 8) as *const f64).read_unaligned();
             }
-            Some((unix_ms() - updated, Values { mode: *self.view.add(16), flags: *self.view.add(17), numbers }))
+            let warnings = (self.view.add(112) as *const u64).read_unaligned();
+            Some((unix_ms() - updated, Values { mode: *self.view.add(16), flags: *self.view.add(17), numbers, warnings }))
         }
     }
 }
