@@ -77,7 +77,7 @@ fn main() {
                 std::process::exit(2);
             }
             log::set_console(true);
-            let (_keep, rx) = mpsc::channel::<()>();
+            let (_keep, rx) = mpsc::channel::<monitor::Msg>();
             let source: Box<dyn monitor::Source> = if simulated { Box::new(monitor::Simulated::new()) } else { Box::new(monitor::Hid::new()) };
             monitor::run(rx, false, source, simulated);
             0

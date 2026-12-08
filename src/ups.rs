@@ -1,6 +1,7 @@
 //! Talking to the UPS: Voltronic "PI01" protocol over USB HID (the 0665:5161 Cypress bridge).
 //! A command is sent as 8-byte output reports, the answer comes back as 8-byte input reports, ending with '\r'.
-//! Only questions (commands starting with Q) can be sent: nothing here can change or switch off the UPS.
+//! Questions (Q...) are sent freely. The only other commands that can be sent are the few in `Control`:
+//! quick battery test, stop test, beeper on/off, and "turn the output off in n minutes, back on when mains returns".
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -34,7 +35,7 @@ impl std::fmt::Display for Error {
             Error::Open(e) => write!(f, "UPS could not be opened (error {e}; is ViewPower still running?)"),
             Error::Io(what, e) => write!(f, "USB {what} failed (error {e})"),
             Error::Timeout => write!(f, "UPS did not answer"),
-            Error::Nak => write!(f, "UPS refused the question (NAK)"),
+            Error::Nak => write!(f, "the UPS refused it (NAK)"),
             Error::Bad(s) => write!(f, "unexpected answer: {s}"),
         }
     }
@@ -122,7 +123,19 @@ impl Device {
 
     /// Sends one question ("QGS", "QMOD"...) and returns the answer without the leading '(' and the final '\r'.
     pub fn query(&self, cmd: &str) -> Result<String, Error> {
-        assert!(cmd.starts_with('Q'), "only questions may be sent to the UPS");
+        assert!(cmd.starts_with('Q'), "only questions may be sent to the UPS this way");
+        self.exchange(cmd)
+    }
+
+    /// Sends one of the allowed commands and checks that the UPS accepted it (ACK).
+    pub fn command(&self, c: Control) -> Result<(), Error> {
+        match self.exchange(&c.text())?.as_str() {
+            "ACK" => Ok(()),
+            other => Err(Error::Bad(other.to_string())),
+        }
+    }
+
+    fn exchange(&self, cmd: &str) -> Result<String, Error> {
         unsafe {
             HidD_FlushQueue(self.handle);
         }
@@ -155,6 +168,56 @@ impl Device {
             return Err(Error::Nak);
         }
         Ok(text)
+    }
+}
+
+/// The only commands other than questions that UPS Guard can send (from the NUT voltronic driver's table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// "T": 10-second battery test.
+    QuickTest,
+    /// "CT": stop a battery test.
+    StopTest,
+    /// "BZON" / "BZOFF".
+    BeeperOn,
+    BeeperOff,
+    /// "S<nn>": turn the output off after n minutes (1 to 10), and back on when mains power returns.
+    OffThenOnWhenMainsBack(u8),
+    /// "CS": cancel that.
+    CancelOff,
+}
+
+impl Control {
+    fn text(self) -> String {
+        match self {
+            Control::QuickTest => "T".into(),
+            Control::StopTest => "CT".into(),
+            Control::BeeperOn => "BZON".into(),
+            Control::BeeperOff => "BZOFF".into(),
+            Control::OffThenOnWhenMainsBack(m) => format!("S{:02}", m.clamp(1, 10)),
+            Control::CancelOff => "CS".into(),
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Control::QuickTest => "quick battery test".into(),
+            Control::StopTest => "stop battery test".into(),
+            Control::BeeperOn => "beeper on".into(),
+            Control::BeeperOff => "beeper off".into(),
+            Control::OffThenOnWhenMainsBack(m) => format!("UPS output off in {} min, back on with mains", m.clamp(1, 10)),
+            Control::CancelOff => "cancel UPS output off".into(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Control> {
+        match s.trim() {
+            "quick_test" => Some(Control::QuickTest),
+            "stop_test" => Some(Control::StopTest),
+            "beeper_on" => Some(Control::BeeperOn),
+            "beeper_off" => Some(Control::BeeperOff),
+            _ => None,
+        }
     }
 }
 

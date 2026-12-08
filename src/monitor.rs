@@ -6,17 +6,25 @@
 //! It first shows a countdown with a Cancel button. After one Cancel it only acts again if the UPS itself reports
 //! "battery low"; after a second Cancel it leaves it to you until the power comes back.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::config::{Action, Config};
 use crate::notify::{self, Answer};
 use crate::share::{self, Values, Writer};
-use crate::ups::{self, Device, Error, Mode, Status};
+use crate::history::Recorder;
+use crate::ups::{self, Control, Device, Error, Mode, Status};
 use crate::log;
+
+/// What the loop can be told: stop, or send a command to the UPS (from the app) and answer with a sentence.
+pub enum Msg {
+    Stop,
+    Control(Control, Sender<String>),
+}
 
 pub trait Source {
     fn read(&mut self) -> Result<Status, Error>;
+    fn control(&mut self, c: Control) -> Result<(), Error>;
     /// Model description, read when contact is made.
     fn describe(&mut self) -> String;
 }
@@ -39,6 +47,17 @@ impl Source for Hid {
         }
         let result = ups::read_status(self.dev.as_ref().unwrap());
         if result.is_err() {
+            self.dev = None;
+        }
+        result
+    }
+
+    fn control(&mut self, c: Control) -> Result<(), Error> {
+        if self.dev.is_none() {
+            self.dev = Some(Device::open()?);
+        }
+        let result = self.dev.as_ref().unwrap().command(c);
+        if matches!(result, Err(Error::Io(..)) | Err(Error::Timeout)) {
             self.dev = None;
         }
         result
@@ -87,6 +106,10 @@ impl Source for Simulated {
     fn describe(&mut self) -> String {
         "SIMULATED UPS (test)".into()
     }
+
+    fn control(&mut self, _c: Control) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 fn nan(v: Option<f64>) -> f64 {
@@ -124,7 +147,7 @@ struct Outage {
     low_logged: bool,
 }
 
-pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simulated: bool) {
+pub fn run(stop: Receiver<Msg>, service: bool, mut source: Box<dyn Source>, simulated: bool) {
     let mut cfg = Config::load();
     let mut cfg_time = Config::modified();
     if simulated {
@@ -151,6 +174,7 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
     let mut outage = Outage::default();
     let mut countdown: Option<Countdown> = None;
     let mut last_loop = Instant::now();
+    let mut history = Recorder::default();
 
     loop {
         // A long gap means Windows slept or hibernated: a new start for the outage rules.
@@ -181,6 +205,9 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
                     st.warnings = last_warnings.clone();
                 }
                 failures = 0;
+                if !simulated {
+                    history.add(&st);
+                }
                 if !connected {
                     connected = true;
                     log::write(&format!("{} UPS: {}", if ever_connected { "Contact back with the" } else { "Connected to the" }, source.describe()));
@@ -368,28 +395,61 @@ pub fn run(stop: Receiver<()>, service: bool, mut source: Box<dyn Source>, simul
             if go {
                 let reason = countdown.take().map(|c| c.reason).unwrap_or_default();
                 outage.acted = true;
-                act(&cfg, &reason);
+                act(&cfg, &reason, source.as_mut());
             }
         }
 
         last_loop = Instant::now();
         let wait = if !connected { 10 } else if on_battery || countdown.is_some() { 1 } else { cfg.poll_seconds as u64 };
         match stop.recv_timeout(Duration::from_secs(wait)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Msg::Control(c, reply)) => {
+                let answer = match source.control(c) {
+                    Ok(()) => {
+                        log::write(&format!("Request from the app: {}: accepted by the UPS", c.name()));
+                        format!("Done: the UPS accepted it ({}).", c.name())
+                    }
+                    Err(Error::Nak) => {
+                        log::write(&format!("Request from the app: {}: refused by the UPS (NAK)", c.name()));
+                        "The UPS refused it (NAK): it may not support this, or not right now.".into()
+                    }
+                    Err(e) => {
+                        log::write(&format!("Request from the app: {}: FAILED ({e})", c.name()));
+                        format!("Failed: {e}.")
+                    }
+                };
+                let _ = reply.send(answer);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
     log::write("UPS Guard stopped");
 }
 
-fn act(cfg: &Config, reason: &str) {
+fn act(cfg: &Config, reason: &str, source: &mut dyn Source) {
     if cfg.dry_run {
-        log::write(&format!("DRY RUN: the PC would {} now ({reason})", action_name(cfg.action)));
+        log::write(&format!(
+            "DRY RUN: the PC would {} now ({reason}){}",
+            action_name(cfg.action),
+            if cfg.ups_off && cfg.action != Action::None { format!(", and the UPS output would go off {} min later", cfg.ups_off_minutes) } else { String::new() }
+        ));
         if cfg.notify {
             notify::info(&format!("Test mode: the PC would {} now ({reason}).", action_name(cfg.action)), false, 60);
         }
         return;
     }
+    let ups_off = cfg.ups_off
+        && cfg.action != Action::None
+        && match source.control(Control::OffThenOnWhenMainsBack(cfg.ups_off_minutes as u8)) {
+            Ok(()) => {
+                log::write(&format!("UPS told to turn its output off in {} min, and back on when mains power returns", cfg.ups_off_minutes));
+                true
+            }
+            Err(e) => {
+                log::write(&format!("Could not tell the UPS to turn off later ({e})"));
+                false
+            }
+        };
     let result = match cfg.action {
         Action::Hibernate => {
             log::write(&format!("Hibernating now ({reason})"));
@@ -406,6 +466,12 @@ fn act(cfg: &Config, reason: &str) {
     };
     if let Err(e) = result {
         log::write(&format!("FAILED: {e}"));
+        if ups_off {
+            match source.control(Control::CancelOff) {
+                Ok(()) => log::write("UPS output off cancelled, since the PC is still on"),
+                Err(e) => log::write(&format!("Could not cancel the UPS output off ({e}): the PC will lose power")),
+            }
+        }
     }
 }
 

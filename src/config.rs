@@ -19,6 +19,8 @@ pub struct Config {
     pub countdown_seconds: u32,
     pub poll_seconds: u32,
     pub notify: bool,
+    pub ups_off: bool,
+    pub ups_off_minutes: u32,
 }
 
 impl Default for Config {
@@ -32,11 +34,17 @@ impl Default for Config {
             countdown_seconds: 60,
             poll_seconds: 5,
             notify: true,
+            ups_off: false,
+            ups_off_minutes: 2,
         }
     }
 }
 
+/// The data folder; UPSGUARD_DIR can point elsewhere (for tests, without touching the real files).
 pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("UPSGUARD_DIR") {
+        return PathBuf::from(d);
+    }
     let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     base.join("UpsGuard")
 }
@@ -69,6 +77,12 @@ poll_seconds = 5
 
 # Show messages on screen (power cut, power back, countdown).
 notify = true
+
+# When the PC shuts down or hibernates for a power cut, also tell the UPS to turn its output off this many
+# minutes later (1 to 10) and back on when mains power returns. Saves the battery during a long cut; with the
+# BIOS set to power on after AC loss, the PC then starts again by itself.
+ups_off = false
+ups_off_minutes = 2
 ";
 
 impl Config {
@@ -115,6 +129,8 @@ impl Config {
                 "countdown_seconds" => c.countdown_seconds = n.unwrap_or(c.countdown_seconds).clamp(10, 600),
                 "poll_seconds" => c.poll_seconds = n.unwrap_or(c.poll_seconds).clamp(1, 60),
                 "notify" => c.notify = b.unwrap_or(true),
+                "ups_off" => c.ups_off = b.unwrap_or(false),
+                "ups_off_minutes" => c.ups_off_minutes = n.unwrap_or(c.ups_off_minutes).clamp(1, 10),
                 _ => {}
             }
         }
@@ -141,6 +157,8 @@ impl Config {
             "countdown_seconds" => self.countdown_seconds.to_string(),
             "poll_seconds" => self.poll_seconds.to_string(),
             "notify" => self.notify.to_string(),
+            "ups_off" => self.ups_off.to_string(),
+            "ups_off_minutes" => self.ups_off_minutes.to_string(),
             _ => return None,
         })
     }

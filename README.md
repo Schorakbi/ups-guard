@@ -20,11 +20,18 @@ Why it exists: ViewPower started burning **two full CPU cores** at idle on our P
   - logs events only: power cut, power back (with the duration), battery low, UPS fault, each UPS warning by name (and when it clears), lost USB contact;
   - shows messages on the signed-in user's screen;
   - **acts** on battery when the UPS reports battery low, the charge falls to *x* %, the runtime left falls to *y* min, or the power has been out for *z* min. It first shows a countdown with **OK (now)** and **Cancel**, then shuts down or hibernates (hibernation falls back to shutdown if it's turned off in Windows);
-  - after one Cancel, it only acts again if the UPS itself reports battery low; after a second Cancel, it leaves it to you until the power comes back.
-- **App** (`upsguard-app.exe`, Start menu "UPS Guard"): live dashboard (load in % and watts, battery, runtime, temperature, input/output voltage and frequency, and a Health card listing any fault or UPS warning in plain words), events list with a *Problems only* filter, settings with Save (including how often to check the UPS).
+  - after one Cancel, it only acts again if the UPS itself reports battery low; after a second Cancel, it leaves it to you until the power comes back;
+  - optionally (`ups_off`), right before shutting down or hibernating, tells the UPS to turn its output off *n* minutes later and back on when mains power returns. That saves the battery during a long cut; with the BIOS set to power on after AC loss, the PC then starts again by itself. If the shutdown fails, it cancels this so the PC keeps its power;
+  - saves one point a minute for the graphs (`history.bin`, about 400 KB a week, keeps 7 to 14 days).
+- **App** (`upsguard-app.exe`, Start menu "UPS Guard"):
+  - live dashboard (load in % and watts, battery, runtime, temperature, input/output voltage and frequency, and a Health card listing any fault or UPS warning in plain words);
+  - history graphs over 1 hour, 6 hours, 24 hours or 7 days: load (average and peak), battery charge, wall and output voltage, with power cuts shaded;
+  - events list with a *Problems only* filter;
+  - settings with Save, and UPS controls: quick battery test (about 10 s), stop test, beeper sound on/off;
+  - optional tray icon (green, orange or red dot, values in the tooltip) that starts at sign-in; closing the window then keeps it in the tray. About 2 MB.
 - **Shared values** for other apps (for example AIO Screen boxes): shared memory `Global\UpsGuard.Status`, layout in [`src/share.rs`](src/share.rs).
 
-Only *questions* are ever sent to the UPS (commands starting with `Q`, enforced in code): nothing here can switch the UPS off, change its settings or start a battery test.
+Questions (`Q...`) are sent freely. The only other commands it can send are a fixed list in code (`ups::Control`): `T` (quick battery test), `CT` (stop test), `BZON` / `BZOFF` (beeper), `S<n>` (output off in *n* minutes, back on with mains) and `CS` (cancel that). Nothing can change the UPS settings or start the deep battery test. The app asks the service for these over the pipe `\\.\pipe\UpsGuard` (signed-in users only, local only).
 
 ## Install
 
@@ -64,10 +71,14 @@ upsguard uninstall   remove the service (administrator)
 | `countdown_seconds` | `60` | warning with OK / Cancel before acting |
 | `poll_seconds` | `5` | reading interval on mains power (1 to 60); on battery it reads every second |
 | `notify` | `true` | messages on screen |
+| `ups_off` | `false` | also turn the UPS output off after the PC shuts down for a power cut |
+| `ups_off_minutes` | `2` | how long after (1 to 10 min): time for Windows to finish |
+
+For tests, the environment variable `UPSGUARD_DIR` points the program at another data folder.
 
 ## How it talks to the UPS
 
-The UPS shows up as a plain HID device. A command such as `QGS\r` is sent in 8-byte output reports; the answer comes back in 8-byte input reports, ending with `\r`. Used: `QMOD` (mode), `QGS` (voltages, frequency, load, battery voltage, temperature, flags), `QBV` (battery charge and runtime), `QWS` (64 warning bits, checked on every read), `QMD` (model). The status flags and the warning names are read as the [Network UPS Tools](https://networkupstools.org/docs/man/nutdrv_qx.html) voltronic driver reads them.
+The UPS shows up as a plain HID device. A command such as `QGS\r` is sent in 8-byte output reports; the answer comes back in 8-byte input reports, ending with `\r`. Used: `QMOD` (mode), `QGS` (voltages, frequency, load, battery voltage, temperature, flags), `QBV` (battery charge and runtime), `QWS` (64 warning bits, checked on every read), `QMD` (model). Commands are answered `(ACK` or `(NAK`. The status flags and the warning names are read as the [Network UPS Tools](https://networkupstools.org/docs/man/nutdrv_qx.html) voltronic driver reads them.
 
 Tested with a BlueWalker online UPS reporting model `WPHVT1K0` (1000 VA / 900 W, 2 x 12 V).
 

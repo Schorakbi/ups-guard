@@ -1,21 +1,26 @@
-//! UPS Guard window: live dashboard, events and settings. Plain Win32 + GDI (no GPU, no framework), so it costs
-//! a few MB only while it is open. It never talks to the UPS: it reads what the service shares.
+//! UPS Guard window: live dashboard, history graphs, events and settings, and an optional tray icon. Plain Win32 +
+//! GDI (no GPU, no framework), so it costs a few MB. It never talks to the UPS itself: it reads what the service
+//! shares, and asks the service (over a pipe) for the few UPS commands it offers.
 
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use upsguard::config::{self, Action, Config};
 use upsguard::share::{self, Reader};
-use upsguard::{power, service, ups};
+use upsguard::{history, pipe, power, service, ups};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::*;
 use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Time::*;
+use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -37,6 +42,9 @@ const GREEN: u32 = rgb(76, 201, 120);
 const ORANGE: u32 = rgb(255, 165, 60);
 const RED: u32 = rgb(240, 80, 80);
 const ACCENT: u32 = rgb(79, 195, 247);
+const BATTERY_BG: u32 = rgb(70, 50, 28);
+const LOAD_PEAK: u32 = rgb(52, 90, 115);
+const VOLT_BAND: u32 = rgb(45, 95, 125);
 
 const TIMER: usize = 1;
 const ID_ACTION: isize = 101;
@@ -50,10 +58,24 @@ const ID_SAVE: isize = 108;
 const ID_POLL: isize = 109;
 const ID_PROBLEMS: isize = 111;
 const ID_EVENTS: isize = 110;
+const ID_UPSOFF: isize = 112;
+const ID_UPSOFF_MIN: isize = 113;
+const ID_TRAY: isize = 114;
+const ID_TEST: isize = 120;
+const ID_STOPTEST: isize = 121;
+const ID_BEEP_ON: isize = 122;
+const ID_BEEP_OFF: isize = 123;
+const WM_CONTROL_DONE: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "UPS Guard";
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Dashboard,
+    History,
     Events,
     Settings,
 }
@@ -82,6 +104,15 @@ struct App {
     events: HWND,
     status_text: String,
     problems_only: bool,
+    history: Vec<history::Record>,
+    history_stamp: Option<std::time::SystemTime>,
+    range: u32,
+    control_text: String,
+    control_busy: bool,
+    tray: bool,
+    tray_icon: HICON,
+    tray_color: u32,
+    tray_tip: String,
     bg_brush: HBRUSH,
     card_brush: HBRUSH,
 }
@@ -155,6 +186,13 @@ impl App {
         }
         self.values = self.reader.as_ref().and_then(|r| r.read());
         self.service_running = matches!(service::state_of(service::NAME), Some(windows_service::service::ServiceState::Running));
+        if self.tab == Tab::History {
+            let stamp = history::file_stamp();
+            if stamp != self.history_stamp {
+                self.history_stamp = stamp;
+                self.history = history::read_since(history::now_minute().saturating_sub(7 * 1440));
+            }
+        }
         let stamp = std::fs::metadata(config::dir().join("events.log")).and_then(|m| m.modified()).ok();
         if stamp != self.log_stamp {
             self.log_stamp = stamp;
@@ -200,12 +238,71 @@ impl App {
         r
     }
 
-    fn tab_rects(&self) -> [(Tab, &'static str, RECT); 3] {
+    fn tab_rects(&self) -> [(Tab, &'static str, RECT); 4] {
         let r = self.client();
         let (tw, th, top) = (self.s(110), self.s(34), self.s(14));
         let right = r.right - self.s(20);
-        let rect = |i: i32| RECT { left: right - (3 - i) * tw, top, right: right - (2 - i) * tw - self.s(6), bottom: top + th };
-        [(Tab::Dashboard, "Dashboard", rect(0)), (Tab::Events, "Events", rect(1)), (Tab::Settings, "Settings", rect(2))]
+        let rect = |i: i32| RECT { left: right - (4 - i) * tw, top, right: right - (3 - i) * tw - self.s(6), bottom: top + th };
+        [(Tab::Dashboard, "Dashboard", rect(0)), (Tab::History, "History", rect(1)), (Tab::Events, "Events", rect(2)), (Tab::Settings, "Settings", rect(3))]
+    }
+
+    fn range_rects(&self) -> [(u32, &'static str, RECT); 4] {
+        let top = self.s(72);
+        let r = |i: i32| RECT { left: self.s(20) + i * self.s(96), top, right: self.s(20) + i * self.s(96) + self.s(88), bottom: top + self.s(30) };
+        [(60, "1 hour", r(0)), (360, "6 hours", r(1)), (1440, "24 hours", r(2)), (10080, "7 days", r(3))]
+    }
+
+    unsafe fn tray_add(&mut self) {
+        let mut d = tray_data(self.hwnd);
+        let (state, color) = overall(self);
+        self.tray_icon = dot_icon(color);
+        self.tray_color = color;
+        self.tray_tip = tip_text(self, state);
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = self.tray_icon;
+        set_tip(&mut d, &self.tray_tip);
+        Shell_NotifyIconW(NIM_ADD, &d);
+        self.tray = true;
+    }
+
+    unsafe fn tray_remove(&mut self) {
+        if !self.tray {
+            return;
+        }
+        let d = tray_data(self.hwnd);
+        Shell_NotifyIconW(NIM_DELETE, &d);
+        if self.tray_icon != 0 {
+            DestroyIcon(self.tray_icon);
+            self.tray_icon = 0;
+        }
+        self.tray = false;
+    }
+
+    unsafe fn tray_update(&mut self) {
+        if !self.tray {
+            return;
+        }
+        let (state, color) = overall(self);
+        let tip = tip_text(self, state);
+        if color == self.tray_color && tip == self.tray_tip {
+            return;
+        }
+        let mut d = tray_data(self.hwnd);
+        d.uFlags = NIF_TIP;
+        let old = self.tray_icon;
+        if color != self.tray_color {
+            self.tray_icon = dot_icon(color);
+            self.tray_color = color;
+            d.uFlags |= NIF_ICON;
+            d.hIcon = self.tray_icon;
+        }
+        self.tray_tip = tip;
+        set_tip(&mut d, &self.tray_tip);
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+        if old != self.tray_icon && old != 0 {
+            DestroyIcon(old);
+        }
     }
 
     fn layout(&self) {
@@ -222,7 +319,7 @@ impl App {
             show(problems, self.tab == Tab::Events);
 
             let x = self.s(370);
-            let row = |i: i32| top + self.s(24) + i * self.s(46);
+            let row = |i: i32| top + self.s(24) + i * self.s(42);
             let place = |id: isize, i: i32, width: i32, height: i32| {
                 let h = self.control(id);
                 MoveWindow(h, x, row(i), self.s(width), self.s(height), 1);
@@ -236,7 +333,20 @@ impl App {
             place(ID_POLL, 5, 80, 28);
             place(ID_NOTIFY, 6, 24, 24);
             place(ID_DRYRUN, 7, 24, 24);
-            place(ID_SAVE, 8, 140, 34);
+            place(ID_UPSOFF, 8, 24, 24);
+            place(ID_UPSOFF_MIN, 9, 80, 28);
+            place(ID_SAVE, 10, 140, 34);
+            let rx = self.s(620);
+            let put = |id: isize, x: i32, i: i32, width: i32, height: i32| {
+                let h = self.control(id);
+                MoveWindow(h, x, row(i), self.s(width), self.s(height), 1);
+                show(h, self.tab == Tab::Settings);
+            };
+            put(ID_TEST, rx, 1, 155, 32);
+            put(ID_STOPTEST, rx + self.s(165), 1, 155, 32);
+            put(ID_BEEP_ON, rx, 2, 155, 32);
+            put(ID_BEEP_OFF, rx + self.s(165), 2, 155, 32);
+            put(ID_TRAY, rx, 7, 24, 24);
         }
     }
 
@@ -254,12 +364,15 @@ impl App {
                 (ID_RUNTIME, self.cfg.min_runtime),
                 (ID_COUNTDOWN, self.cfg.countdown_seconds),
                 (ID_POLL, self.cfg.poll_seconds),
+                (ID_UPSOFF_MIN, self.cfg.ups_off_minutes),
             ] {
                 let t = w(&v.to_string());
                 SetWindowTextW(self.control(id), t.as_ptr());
             }
             SendMessageW(self.control(ID_NOTIFY), BM_SETCHECK, self.cfg.notify as usize, 0);
             SendMessageW(self.control(ID_DRYRUN), BM_SETCHECK, self.cfg.dry_run as usize, 0);
+            SendMessageW(self.control(ID_UPSOFF), BM_SETCHECK, self.cfg.ups_off as usize, 0);
+            SendMessageW(self.control(ID_TRAY), BM_SETCHECK, tray_at_signin() as usize, 0);
         }
     }
 
@@ -286,6 +399,8 @@ impl App {
         c.poll_seconds = self.number(ID_POLL).unwrap_or(c.poll_seconds).clamp(1, 60);
         c.notify = unsafe { SendMessageW(self.control(ID_NOTIFY), BM_GETCHECK, 0, 0) } == 1;
         c.dry_run = unsafe { SendMessageW(self.control(ID_DRYRUN), BM_GETCHECK, 0, 0) } == 1;
+        c.ups_off = unsafe { SendMessageW(self.control(ID_UPSOFF), BM_GETCHECK, 0, 0) } == 1;
+        c.ups_off_minutes = self.number(ID_UPSOFF_MIN).unwrap_or(c.ups_off_minutes).clamp(1, 10);
         match c.save() {
             Ok(()) => {
                 self.cfg = c;
@@ -336,6 +451,336 @@ fn is_problem(line: &str) -> bool {
     PROBLEM_WORDS.iter().any(|w| line.contains(w))
 }
 
+fn overall(app: &App) -> (&'static str, u32) {
+    let (age, v) = match &app.values {
+        Some((age, v)) => (*age, Some(v)),
+        None => (i64::MAX, None),
+    };
+    let fresh = v.is_some() && age < 20_000;
+    let connected = fresh && v.map(|v| v.flags & share::CONNECTED != 0).unwrap_or(false);
+    let flags = if connected { v.unwrap().flags } else { 0 };
+    if !app.service_running {
+        ("Service not running", RED)
+    } else if !fresh {
+        ("No data from the service", RED)
+    } else if !connected {
+        ("UPS not connected", RED)
+    } else if flags & share::FAULT != 0 {
+        ("UPS FAULT", RED)
+    } else if flags & share::ON_BATTERY != 0 {
+        ("On battery", ORANGE)
+    } else if v.map(|v| v.warnings != 0).unwrap_or(false) {
+        ("On mains power, with a warning", ORANGE)
+    } else {
+        ("On mains power", GREEN)
+    }
+}
+
+fn tip_text(app: &App, state: &str) -> String {
+    let mut t = format!("UPS Guard: {state}");
+    if let Some((age, v)) = &app.values {
+        if *age < 20_000 && v.flags & share::CONNECTED != 0 {
+            t.push_str(&format!("\nLoad {}  ·  battery {}", num(v.numbers[4], 0, " %"), num(v.numbers[6], 0, " %")));
+        }
+    }
+    t
+}
+
+unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+    d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = hwnd;
+    d.uID = 1;
+    d
+}
+
+fn set_tip(d: &mut NOTIFYICONDATAW, tip: &str) {
+    let t: Vec<u16> = tip.encode_utf16().take(127).collect();
+    d.szTip = [0; 128];
+    d.szTip[..t.len()].copy_from_slice(&t);
+}
+
+/// A small round icon of one color, for the tray.
+unsafe fn dot_icon(color: u32) -> HICON {
+    let size = GetSystemMetrics(SM_CXSMICON).max(16);
+    let screen = GetDC(0);
+    let dc = CreateCompatibleDC(screen);
+    let mask = CreateBitmap(size, size, 1, 1, null());
+    let image = CreateCompatibleBitmap(screen, size, size);
+    let old = SelectObject(dc, mask);
+    PatBlt(dc, 0, 0, size, size, WHITENESS);
+    SelectObject(dc, GetStockObject(BLACK_BRUSH));
+    SelectObject(dc, GetStockObject(BLACK_PEN));
+    Ellipse(dc, 1, 1, size - 1, size - 1);
+    SelectObject(dc, image);
+    PatBlt(dc, 0, 0, size, size, BLACKNESS);
+    let brush = CreateSolidBrush(color);
+    SelectObject(dc, brush);
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, 1, 1, size, size);
+    SelectObject(dc, old);
+    DeleteObject(brush);
+    DeleteDC(dc);
+    ReleaseDC(0, screen);
+    let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: image };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(mask);
+    DeleteObject(image);
+    icon
+}
+
+fn tray_at_signin() -> bool {
+    let (k, v) = (w(RUN_KEY), w(RUN_VALUE));
+    let mut size = 0u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut size) == 0 }
+}
+
+fn set_tray_at_signin(on: bool) -> bool {
+    let (k, v) = (w(RUN_KEY), w(RUN_VALUE));
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return false };
+            let cmd = w(&format!("\"{}\" --tray", exe.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), REG_SZ, cmd.as_ptr() as *const c_void, (cmd.len() * 2) as u32) == 0
+        } else {
+            let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr());
+            r == 0 || r == ERROR_FILE_NOT_FOUND
+        }
+    }
+}
+
+unsafe fn show_main(hwnd: HWND) {
+    ShowWindow(hwnd, SW_SHOW);
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(hwnd);
+    PostMessageW(hwnd, WM_TIMER, TIMER, 0);
+}
+
+fn local(minute: u32) -> SYSTEMTIME {
+    unsafe {
+        let v: u64 = (minute as u64 * 60 + 11_644_473_600) * 10_000_000;
+        let ft = FILETIME { dwLowDateTime: v as u32, dwHighDateTime: (v >> 32) as u32 };
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut loc: SYSTEMTIME = std::mem::zeroed();
+        FileTimeToSystemTime(&ft, &mut utc);
+        SystemTimeToTzSpecificLocalTime(null(), &utc, &mut loc);
+        loc
+    }
+}
+
+fn time_label(minute: u32, with_day: bool) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let t = local(minute);
+    if with_day {
+        format!("{} {:02}:{:02}", DAYS[t.wDayOfWeek as usize % 7], t.wHour, t.wMinute)
+    } else {
+        format!("{:02}:{:02}", t.wHour, t.wMinute)
+    }
+}
+
+struct Series {
+    get: fn(&history::Record) -> f32,
+    color: u32,
+    width: i32,
+}
+
+type Band = (fn(&history::Record) -> f32, fn(&history::Record) -> f32, u32);
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn chart(app: &App, dc: HDC, rc: RECT, title: &str, now_text: &str, recs: &[&history::Record], since: u32, span: u32, lo: f32, hi: f32, unit: &str, band: Option<Band>, lines: &[Series]) {
+    let s = |v: i32| app.s(v);
+    round(dc, &rc, CARD, s(14));
+    text(dc, title, app.fonts.small, DIM, RECT { left: rc.left + s(18), top: rc.top + s(12), right: rc.right - s(220), bottom: rc.top + s(30) }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    text(dc, now_text, app.fonts.bold, TEXT, RECT { left: rc.right - s(320), top: rc.top + s(10), right: rc.right - s(18), bottom: rc.top + s(30) }, DT_RIGHT | DT_SINGLELINE);
+    let p = RECT { left: rc.left + s(56), top: rc.top + s(38), right: rc.right - s(18), bottom: rc.bottom - s(26) };
+    let pw = (p.right - p.left).max(1);
+    let ph = (p.bottom - p.top).max(1);
+    let span = span.max(1);
+    let y_of = |v: f32| p.bottom - (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * ph as f32) as i32;
+    let x_of = |m: u32| p.left + (m.saturating_sub(since) as f64 * pw as f64 / span as f64) as i32;
+
+    for v in [lo, (lo + hi) / 2.0, hi] {
+        let y = y_of(v);
+        fill(dc, &RECT { left: p.left, top: y, right: p.right, bottom: y + 1 }, LINE);
+        text(dc, &format!("{v:.0}{unit}"), app.fonts.small, DIM, RECT { left: rc.left + s(4), top: y - s(9), right: p.left - s(8), bottom: y + s(9) }, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    }
+    for r in recs.iter().filter(|r| r.flags & history::ON_BATTERY != 0) {
+        let x0 = x_of(r.minute);
+        let x1 = x_of(r.minute + 1).max(x0 + 1).min(p.right);
+        fill(dc, &RECT { left: x0, top: p.top, right: x1, bottom: p.bottom }, BATTERY_BG);
+    }
+
+    let n = (pw as u32).min(span).max(1) as usize;
+    let bucket = |m: u32| ((m.saturating_sub(since) as u64 * n as u64 / span as u64) as usize).min(n - 1);
+    let bx = |i: usize| p.left + ((i as f64 + 0.5) * pw as f64 / n as f64) as i32;
+    if let Some((low, high, color)) = band {
+        let mut mins = vec![f32::NAN; n];
+        let mut maxs = vec![f32::NAN; n];
+        for r in recs {
+            let i = bucket(r.minute);
+            let (a, b) = (low(r), high(r));
+            if a.is_finite() {
+                mins[i] = if mins[i].is_nan() { a } else { mins[i].min(a) };
+            }
+            if b.is_finite() {
+                maxs[i] = if maxs[i].is_nan() { b } else { maxs[i].max(b) };
+            }
+        }
+        let width = (pw / n as i32).max(1);
+        for i in 0..n {
+            if mins[i].is_finite() && maxs[i].is_finite() {
+                let x = bx(i) - width / 2;
+                let (y0, y1) = (y_of(maxs[i]), y_of(mins[i]));
+                fill(dc, &RECT { left: x, top: y0, right: x + width, bottom: (y1 + 1).max(y0 + 2) }, color);
+            }
+        }
+    }
+    for line in lines {
+        let mut sum = vec![0f64; n];
+        let mut count = vec![0u32; n];
+        for r in recs {
+            let v = (line.get)(r);
+            if v.is_finite() {
+                let i = bucket(r.minute);
+                sum[i] += v as f64;
+                count[i] += 1;
+            }
+        }
+        let pen = CreatePen(PS_SOLID, s(line.width).max(1), line.color);
+        let old = SelectObject(dc, pen);
+        let draw = |pts: &mut Vec<POINT>| {
+            if pts.len() == 1 {
+                let p0 = pts[0];
+                pts.push(POINT { x: p0.x + 1, y: p0.y });
+            }
+            if pts.len() >= 2 {
+                Polyline(dc, pts.as_ptr(), pts.len() as i32);
+            }
+            pts.clear();
+        };
+        let mut pts: Vec<POINT> = Vec::new();
+        for i in 0..n {
+            if count[i] > 0 {
+                pts.push(POINT { x: bx(i), y: y_of((sum[i] / count[i] as f64) as f32) });
+            } else {
+                draw(&mut pts);
+            }
+        }
+        draw(&mut pts);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+
+    let with_day = span > 1440;
+    for k in 0..=4u32 {
+        let m = since + span * k / 4;
+        let x = x_of(m);
+        let half = s(60);
+        let (l, r2, f) = if k == 0 { (x, x + 2 * half, DT_LEFT) } else if k == 4 { (x - 2 * half, x, DT_RIGHT) } else { (x - half, x + half, DT_CENTER) };
+        text(dc, &time_label(m, with_day), app.fonts.small, DIM, RECT { left: l, top: p.bottom + s(6), right: r2, bottom: p.bottom + s(24) }, f | DT_SINGLELINE);
+    }
+}
+
+unsafe fn paint_history(app: &App, dc: HDC, r: RECT) {
+    let s = |v: i32| app.s(v);
+    let ranges = app.range_rects();
+    for (mins, name, rc) in ranges {
+        let on = mins == app.range;
+        round(dc, &rc, if on { ACCENT } else { CARD }, s(8));
+        text(dc, name, app.fonts.bold, if on { BG } else { DIM }, rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    let now = history::now_minute();
+    let span = app.range;
+    let since = now.saturating_sub(span);
+    let recs: Vec<&history::Record> = app.history.iter().filter(|x| x.minute >= since && x.minute <= now).collect();
+    let (mut cuts, mut on_battery) = (0u32, 0u32);
+    let mut prev: Option<(u32, bool)> = None;
+    for x in &recs {
+        let b = x.flags & history::ON_BATTERY != 0;
+        if b {
+            on_battery += 1;
+            if !matches!(prev, Some((m, true)) if x.minute <= m + 2) {
+                cuts += 1;
+            }
+        }
+        prev = Some((x.minute, b));
+    }
+    let summary = if recs.is_empty() {
+        "No history for this period yet: the service saves one point a minute.".to_string()
+    } else if cuts == 0 {
+        "No power cut in this period".to_string()
+    } else {
+        format!("{cuts} power cut{} in this period, {on_battery} min on battery in total (orange)", if cuts > 1 { "s" } else { "" })
+    };
+    let pr = ranges[0].2;
+    text(dc, &summary, app.fonts.normal, DIM, RECT { left: ranges[3].2.right + s(20), top: pr.top, right: r.right - s(20), bottom: pr.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    let area_top = pr.bottom + s(12);
+    let area_bottom = r.bottom - s(16);
+    let gap = s(12);
+    let h = ((area_bottom - area_top - 2 * gap) / 3).max(s(80));
+    let card = |i: i32| RECT { left: s(20), top: area_top + i * (h + gap), right: r.right - s(20), bottom: area_top + i * (h + gap) + h };
+    let last = recs.last();
+    let lastv = |f: fn(&history::Record) -> f32, unit: &str| last.map(|x| num(f(x) as f64, 0, unit)).unwrap_or_else(|| "–".into());
+    chart(
+        app,
+        dc,
+        card(0),
+        "LOAD (average, and the peak of each minute)",
+        &format!("now {}", lastv(|x| x.load_avg, " %")),
+        &recs,
+        since,
+        span,
+        0.0,
+        100.0,
+        " %",
+        None,
+        &[Series { get: |x| x.load_max, color: LOAD_PEAK, width: 1 }, Series { get: |x| x.load_avg, color: ACCENT, width: 2 }],
+    );
+    chart(
+        app,
+        dc,
+        card(1),
+        "BATTERY CHARGE",
+        &format!("now {}", lastv(|x| x.capacity, " %")),
+        &recs,
+        since,
+        span,
+        0.0,
+        100.0,
+        " %",
+        None,
+        &[Series { get: |x| x.capacity, color: GREEN, width: 2 }],
+    );
+    let (mut vmin, mut vmax) = (f32::MAX, f32::MIN);
+    for x in &recs {
+        for v in [x.input_min, x.input_max, x.output_avg] {
+            if v.is_finite() && v > 50.0 {
+                vmin = vmin.min(v);
+                vmax = vmax.max(v);
+            }
+        }
+    }
+    let (lo, hi) = if vmin <= vmax { (((vmin - 5.0) / 10.0).floor() * 10.0, ((vmax + 5.0) / 10.0).ceil() * 10.0) } else { (200.0, 250.0) };
+    chart(
+        app,
+        dc,
+        card(2),
+        "VOLTAGE: wall input (blue band, lowest to highest), output to the PC (green)",
+        &format!("in {}  ·  out {}", lastv(|x| x.input_max, " V"), lastv(|x| x.output_avg, " V")),
+        &recs,
+        since,
+        span,
+        lo,
+        hi,
+        " V",
+        Some((|x| x.input_min, |x| x.input_max, VOLT_BAND)),
+        &[Series { get: |x| x.output_avg, color: GREEN, width: 2 }],
+    );
+}
+
 fn num(v: f64, digits: usize, unit: &str) -> String {
     if v.is_nan() { "–".into() } else { format!("{v:.digits$}{unit}") }
 }
@@ -366,6 +811,7 @@ unsafe fn paint(app: &App, dc: HDC) {
     let top = s(64);
     match app.tab {
         Tab::Dashboard => paint_dashboard(app, dc, r, top),
+        Tab::History => paint_history(app, dc, r),
         Tab::Events => {
             text(dc, "Problems only (warnings, faults, power cuts, actions)", app.fonts.normal, TEXT, RECT { left: s(54), top: top + s(10), right: r.right - s(20), bottom: top + s(34) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -379,16 +825,28 @@ unsafe fn paint(app: &App, dc: HDC) {
                 ("Check the UPS every (s)", "1 to 60. On battery it always checks every second"),
                 ("Show messages on screen", "Power cut, power back, countdown"),
                 ("Test mode (dry run)", "Only writes what it would do in the log"),
+                ("Then also turn the UPS off", "Saves the battery; back on when mains returns"),
+                ("UPS turns off after (min)", "1 to 10: time for Windows to finish"),
             ];
+            let row = |i: i32| top + s(24) + i * s(42);
             for (i, (l, hint)) in labels.iter().enumerate() {
-                let y = top + s(24) + i as i32 * s(46);
+                let y = row(i as i32);
                 text(dc, l, app.fonts.normal, TEXT, RECT { left: s(24), top: y, right: s(360), bottom: y + s(20) }, DT_LEFT | DT_SINGLELINE);
                 text(dc, hint, app.fonts.small, DIM, RECT { left: s(24), top: y + s(19), right: s(360), bottom: y + s(38) }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            let y = top + s(24) + 8 * s(46);
-            text(dc, &app.status_text, app.fonts.normal, GREEN, RECT { left: s(530), top: y, right: r.right - s(20), bottom: y + s(34) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            let y = y + s(56);
-            text(dc, &format!("Settings file: {}", config::path().display()), app.fonts.small, DIM, RECT { left: s(24), top: y, right: r.right - s(20), bottom: y + s(20) }, DT_LEFT | DT_SINGLELINE);
+            let y = row(10) + s(42);
+            text(dc, &app.status_text, app.fonts.normal, GREEN, RECT { left: s(24), top: y, right: s(600), bottom: y + s(24) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let y = y + s(28);
+            text(dc, &format!("Settings file: {}", config::path().display()), app.fonts.small, DIM, RECT { left: s(24), top: y, right: s(600), bottom: y + s(20) }, DT_LEFT | DT_SINGLELINE);
+
+            let rx = s(620);
+            let rr = r.right - s(20);
+            text(dc, "UPS CONTROLS", app.fonts.small, DIM, RECT { left: rx, top: row(0), right: rr, bottom: row(0) + s(18) }, DT_LEFT | DT_SINGLELINE);
+            text(dc, "Sent to the UPS by the service; the answer shows below", app.fonts.small, DIM, RECT { left: rx, top: row(0) + s(19), right: rr, bottom: row(0) + s(38) }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(dc, &app.control_text, app.fonts.normal, TEXT, RECT { left: rx, top: row(3) + s(4), right: rr, bottom: row(5) + s(30) }, DT_LEFT | DT_WORDBREAK);
+            text(dc, "TRAY ICON", app.fonts.small, DIM, RECT { left: rx, top: row(6) + s(10), right: rr, bottom: row(6) + s(30) }, DT_LEFT | DT_SINGLELINE);
+            text(dc, "Show in the tray, start at sign-in", app.fonts.normal, TEXT, RECT { left: rx + s(32), top: row(7), right: rr, bottom: row(7) + s(20) }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(dc, "Green OK, orange battery or warning, red problem", app.fonts.small, DIM, RECT { left: rx + s(32), top: row(7) + s(19), right: rr, bottom: row(7) + s(38) }, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
 }
@@ -408,21 +866,7 @@ unsafe fn paint_dashboard(app: &App, dc: HDC, r: RECT, top: i32) {
     let n = |i: usize| if connected { v.unwrap().numbers[i] } else { f64::NAN };
     let flags = if connected { v.unwrap().flags } else { 0 };
 
-    let (state, color) = if !app.service_running {
-        ("Service not running", RED)
-    } else if !fresh {
-        ("No data from the service", RED)
-    } else if !connected {
-        ("UPS not connected", RED)
-    } else if flags & share::FAULT != 0 {
-        ("UPS FAULT", RED)
-    } else if flags & share::ON_BATTERY != 0 {
-        ("On battery", ORANGE)
-    } else if v.map(|v| v.warnings != 0).unwrap_or(false) && connected {
-        ("On mains power, with a warning", ORANGE)
-    } else {
-        ("On mains power", GREEN)
-    };
+    let (state, color) = overall(app);
 
     // Status card
     let card = RECT { left: m, top: top + s(6), right: r.right - m, bottom: top + s(116) };
@@ -563,6 +1007,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     DeleteObject(bmp);
                     DeleteDC(mem);
                     EndPaint(hwnd, &ps);
+                } else {
+                    ValidateRect(hwnd, null());
                 }
             });
             0
@@ -571,10 +1017,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             APP.with(|a| {
                 if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
-                    app.refresh();
-                    if app.tab == Tab::Dashboard {
-                        InvalidateRect(hwnd, null(), 0);
+                    if app.tray && IsWindowVisible(hwnd) == 0 {
+                        if app.reader.is_none() {
+                            app.reader = Reader::open();
+                        }
+                        app.values = app.reader.as_ref().and_then(|r| r.read());
+                    } else {
+                        app.refresh();
+                        if matches!(app.tab, Tab::Dashboard | Tab::History) {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
                     }
+                    app.tray_update();
                 }
             });
             0
@@ -591,8 +1045,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 app.cfg = Config::load();
                                 app.settings_to_controls();
                             }
+                            if tab == Tab::History {
+                                app.history_stamp = None;
+                                app.refresh();
+                            }
                             app.layout();
                             InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    if app.tab == Tab::History {
+                        for (mins, _, r) in app.range_rects() {
+                            if x >= r.left && x < r.right && y >= r.top && y < r.bottom && app.range != mins {
+                                app.range = mins;
+                                InvalidateRect(hwnd, null(), 0);
+                            }
                         }
                     }
                 }
@@ -601,6 +1067,62 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as isize;
+            let request = match id {
+                ID_TEST => Some("quick_test"),
+                ID_STOPTEST => Some("stop_test"),
+                ID_BEEP_ON => Some("beeper_on"),
+                ID_BEEP_OFF => Some("beeper_off"),
+                _ => None,
+            };
+            if let Some(req) = request {
+                if id == ID_TEST {
+                    let (t, c) = (w("Run a quick battery test now?\n\nThe UPS runs on its battery for about 10 seconds. The PC stays powered."), w("UPS Guard"));
+                    if MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION) != IDOK {
+                        return 0;
+                    }
+                }
+                let start = APP.with(|a| {
+                    if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                        if app.control_busy {
+                            return false;
+                        }
+                        app.control_busy = true;
+                        app.control_text = "Asking the UPS…".into();
+                        InvalidateRect(hwnd, null(), 0);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if start {
+                    std::thread::spawn(move || {
+                        let answer = pipe::request(req);
+                        unsafe { PostMessageW(hwnd, WM_CONTROL_DONE, 0, Box::into_raw(Box::new(answer)) as isize) };
+                    });
+                }
+                return 0;
+            }
+            if id == ID_TRAY {
+                APP.with(|a| {
+                    if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                        let on = SendMessageW(app.control(ID_TRAY), BM_GETCHECK, 0, 0) == 1;
+                        if set_tray_at_signin(on) {
+                            if on && !app.tray {
+                                app.tray_add();
+                            }
+                            if !on {
+                                app.tray_remove();
+                            }
+                            app.status_text = if on { "Tray icon on. It also starts when you sign in; closing the window keeps it in the tray." } else { "Tray icon off." }.into();
+                        } else {
+                            app.status_text = "Could not change the sign-in setting.".into();
+                            SendMessageW(app.control(ID_TRAY), BM_SETCHECK, (!on) as usize, 0);
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                });
+                return 0;
+            }
             if id == ID_SAVE || id == ID_PROBLEMS {
                 APP.with(|a| {
                     if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
@@ -645,11 +1167,74 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 820 * dpi / 96, y: 690 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 980 * dpi / 96, y: 700 * dpi / 96 };
+            0
+        }
+        WM_CONTROL_DONE => {
+            let answer = *Box::from_raw(lp as *mut String);
+            APP.with(|a| {
+                if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                    app.control_text = answer;
+                    app.control_busy = false;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            0
+        }
+        WM_TRAY => {
+            let event = (lp & 0xFFFF) as u32;
+            if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                show_main(hwnd);
+            } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                let menu = CreatePopupMenu();
+                let (open, exit) = (w("Open UPS Guard"), w("Exit (the tray icon comes back at next sign-in)"));
+                AppendMenuW(menu, MF_STRING, 1, open.as_ptr());
+                AppendMenuW(menu, MF_STRING, 2, exit.as_ptr());
+                let mut pt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+                DestroyMenu(menu);
+                if cmd == 1 {
+                    show_main(hwnd);
+                } else if cmd == 2 {
+                    APP.with(|a| {
+                        if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                            app.tray_remove();
+                        }
+                    });
+                    DestroyWindow(hwnd);
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let tray = APP.with(|a| a.try_borrow().ok().map(|o| o.as_ref().map(|app| app.tray).unwrap_or(false)).unwrap_or(false));
+            if tray {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_DESTROY => {
+            APP.with(|a| {
+                if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                    app.tray_remove();
+                }
+            });
             PostQuitMessage(0);
+            0
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            APP.with(|a| {
+                if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                    if app.tray {
+                        app.tray = false;
+                        app.tray_add();
+                    }
+                }
+            });
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -682,14 +1267,18 @@ fn main() {
         let _ = std::fs::write(std::env::temp_dir().join("upsguard-app-crash.txt"), info.to_string());
     }));
     unsafe {
-        // One window only: bring the open one to the front.
+        // One window only: bring the open one to the front (a second tray start does nothing).
+        let tray_mode = std::env::args().any(|a| a == "--tray");
         let class = w("UpsGuardApp");
         let existing = FindWindowW(class.as_ptr(), null());
         if existing != 0 {
-            ShowWindow(existing, SW_RESTORE);
-            SetForegroundWindow(existing);
+            if !tray_mode {
+                show_main(existing);
+            }
             return;
         }
+        let taskbar = w("TaskbarCreated");
+        TASKBAR_CREATED.store(RegisterWindowMessageW(taskbar.as_ptr()), Ordering::Relaxed);
 
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         enable_visual_styles();
@@ -744,12 +1333,12 @@ fn main() {
         }
         dark_theme(combo, "DarkMode_CFD");
         let mut controls = vec![(ID_ACTION, combo)];
-        for id in [ID_AFTER, ID_CAPACITY, ID_RUNTIME, ID_COUNTDOWN, ID_POLL] {
+        for id in [ID_AFTER, ID_CAPACITY, ID_RUNTIME, ID_COUNTDOWN, ID_POLL, ID_UPSOFF_MIN] {
             let e = child("EDIT", (ES_NUMBER as u32) | WS_BORDER | WS_TABSTOP, id);
             dark_theme(e, "DarkMode_CFD");
             controls.push((id, e));
         }
-        for id in [ID_NOTIFY, ID_DRYRUN, ID_PROBLEMS] {
+        for id in [ID_NOTIFY, ID_DRYRUN, ID_PROBLEMS, ID_UPSOFF, ID_TRAY] {
             let cb = child("BUTTON", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, id);
             dark_theme(cb, "DarkMode_Explorer");
             controls.push((id, cb));
@@ -759,6 +1348,13 @@ fn main() {
         SetWindowTextW(save, st.as_ptr());
         dark_theme(save, "DarkMode_Explorer");
         controls.push((ID_SAVE, save));
+        for (id, label) in [(ID_TEST, "Quick battery test"), (ID_STOPTEST, "Stop the test"), (ID_BEEP_ON, "Beeper sound on"), (ID_BEEP_OFF, "Beeper sound off")] {
+            let b = child("BUTTON", (BS_PUSHBUTTON as u32) | WS_TABSTOP, id);
+            let t = w(label);
+            SetWindowTextW(b, t.as_ptr());
+            dark_theme(b, "DarkMode_Explorer");
+            controls.push((id, b));
+        }
         let events = child("LISTBOX", (LBS_NOINTEGRALHEIGHT as u32) | (LBS_NOSEL as u32) | WS_VSCROLL, ID_EVENTS);
         dark_theme(events, "DarkMode_Explorer");
 
@@ -778,6 +1374,15 @@ fn main() {
             events,
             status_text: String::new(),
             problems_only: false,
+            history: Vec::new(),
+            history_stamp: None,
+            range: 1440,
+            control_text: String::new(),
+            control_busy: false,
+            tray: false,
+            tray_icon: 0,
+            tray_color: 0,
+            tray_tip: String::new(),
             bg_brush: CreateSolidBrush(BG),
             card_brush: CreateSolidBrush(CARD),
         };
@@ -786,7 +1391,7 @@ fn main() {
         app.make_fonts();
         app.refresh();
         app.settings_to_controls();
-        let (width, height) = (app.s(980), app.s(700));
+        let (width, height) = (app.s(1000), app.s(720));
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         SetWindowPos(hwnd, 0, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
@@ -795,7 +1400,16 @@ fn main() {
                 app.layout();
             }
         });
-        ShowWindow(hwnd, SW_SHOW);
+        if tray_mode || tray_at_signin() {
+            APP.with(|a| {
+                if let Some(app) = a.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                    app.tray_add();
+                }
+            });
+        }
+        if !tray_mode {
+            ShowWindow(hwnd, SW_SHOW);
+        }
         SetTimer(hwnd, TIMER, 1000, None);
 
         let mut msg: MSG = std::mem::zeroed();

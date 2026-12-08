@@ -42,9 +42,10 @@ fn status(state: ServiceState, accept: ServiceControlAccept) -> ServiceStatus {
 
 fn run() -> windows_service::Result<()> {
     let (tx, rx) = mpsc::channel();
+    let tx2 = tx.clone();
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = tx.send(());
+            let _ = tx.send(monitor::Msg::Stop);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -52,6 +53,7 @@ fn run() -> windows_service::Result<()> {
     };
     let handle = service_control_handler::register(NAME, handler)?;
     handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN))?;
+    crate::pipe::spawn(tx2);
     monitor::run(rx, true, Box::new(monitor::Hid::new()), false);
     handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()))?;
     Ok(())
@@ -75,6 +77,7 @@ pub fn install() -> Result<String, String> {
     let app = dir.join("upsguard-app.exe");
     if let Some(src) = me.parent().map(|p| p.join("upsguard-app.exe")) {
         if src != app && src.exists() {
+            close_app();
             std::fs::copy(&src, &app).map_err(|e| format!("copy to {}: {e}", app.display()))?;
         }
     }
@@ -173,8 +176,16 @@ fn uninstall_service() -> Result<(), String> {
     service.delete().map_err(|e| e.to_string())
 }
 
+/// Closes the UPS Guard window and tray icon, so its exe can be replaced or deleted.
+fn close_app() {
+    quiet("taskkill.exe", &["/f", "/im", "upsguard-app.exe"]);
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 pub fn uninstall() -> Result<String, String> {
     uninstall_service()?;
+    close_app();
+    quiet("reg.exe", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "UPS Guard", "/f"]);
     let dir = install_dir();
     let _ = std::fs::remove_file(dir.join("upsguard.exe"));
     let _ = std::fs::remove_file(dir.join("upsguard-app.exe"));
