@@ -1290,12 +1290,12 @@ fn main() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: LoadIconW(0, IDI_APPLICATION),
+            hIcon: LoadIconW(instance, 1 as *const u16),
             hCursor: LoadCursorW(0, IDC_ARROW),
             hbrBackground: 0,
             lpszMenuName: null(),
             lpszClassName: class.as_ptr(),
-            hIconSm: 0,
+            hIconSm: LoadImageW(instance, 1 as *const u16, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON,
         };
         RegisterClassExW(&wc);
 

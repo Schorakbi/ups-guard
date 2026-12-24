@@ -1,3 +1,5 @@
+<img src="assets/logo-256.png" width="96" align="right" alt="UPS Guard logo">
+
 # UPS Guard
 
 A tiny replacement for **ViewPower** on Windows, for Voltronic-made UPSs on USB (`0665:5161`: BlueWalker, PowerWalker and other rebrands that speak the Voltronic "PI01" protocol).
@@ -84,7 +86,7 @@ Tested with a BlueWalker online UPS reporting model `WPHVT1K0` (1000 VA / 900 W,
 
 ## Build
 
-Rust stable (the GNU toolchain works without Visual Studio):
+Rust stable (the GNU toolchain works without Visual Studio). The logo is linked into both exes from `assets/upsguard-icon.o`, a resource object made by `tools/make_icon_obj.py` from the PNGs that `tools/logo.ps1` draws (no resource compiler needed):
 
 ```
 cargo build --release
